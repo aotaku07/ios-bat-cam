@@ -13,7 +13,6 @@ struct ContentView: View {
     @AppStorage("analysisIP") private var analysisIP: String = ""                  // PC IP 2
     @AppStorage("thirdIP") private var thirdIP: String = ""                        // PC IP 3
     @AppStorage("cameraRole") private var cameraRole: String = "cam_side_right" // "cam_front", "cam_side_right", "cam_side_left"
-    @AppStorage("rotationAngle") private var rotationAngle: Int = 90 // デフォルト90度回転で左倒れ解消
     @AppStorage("remoteEnabled") private var remoteEnabled: Bool = true
     @AppStorage("shutterSpeedDenominator") private var shutterSpeedDenominator: Double = 0 // 0 = Auto, 1000...2000 = Manual (1/x sec)
     @AppStorage("aspectRatioMode") private var aspectRatioMode: String = "9:16" // "9:16", "16:9", "4:3", "1:1"
@@ -164,8 +163,8 @@ struct ContentView: View {
                         
                         Spacer()
                         
-                        // バージョンバッジ (v2.26)
-                        Text("v2.26")
+                        // バージョンバッジ (v2.27)
+                        Text("v2.27")
                             .font(.system(size: 11, weight: .heavy))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -337,32 +336,6 @@ struct ContentView: View {
                                     .padding(.vertical, 5)
                                     .background(abs(camera.currentZoomFactor - CGFloat(z)) < 0.1 ? Color.yellow : Color.black.opacity(0.6))
                                     .foregroundColor(abs(camera.currentZoomFactor - CGFloat(z)) < 0.1 ? Color.black : Color.white)
-                                    .cornerRadius(8)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8)
-                                            .stroke(Color.white.opacity(0.3), lineWidth: 1)
-                                    )
-                            }
-                        }
-                    }
-
-                    // 向き・回転バー (0° / 90° / 180° / 270°)
-                    HStack(spacing: 10) {
-                        Text("🔄 向き:")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.white)
-                        
-                        ForEach([0, 90, 180, 270], id: \.self) { deg in
-                            Button(action: {
-                                rotationAngle = deg
-                                camera.setRotation(angle: deg)
-                            }) {
-                                Text("\(deg)°")
-                                    .font(.system(size: 12, weight: .heavy))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(rotationAngle == deg ? Color.green : Color.black.opacity(0.6))
-                                    .foregroundColor(rotationAngle == deg ? Color.black : Color.white)
                                     .cornerRadius(8)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 8)
@@ -747,7 +720,7 @@ struct ContentView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            camera.setRotation(angle: rotationAngle)
+            camera.startGravityOrientationTracker()
             camera.setPowerMode(cameraPowerMode)
             camera.setup240fpsCamera()
             if shutterSpeedDenominator > 0 {
@@ -760,6 +733,7 @@ struct ContentView: View {
             restartListening()
         }
         .onDisappear {
+            camera.stopGravityOrientationTracker()
             chirpDetector.stopDetection()
         }
     }
@@ -1563,6 +1537,15 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
             }
             self.session.commitConfiguration()
 
+            if let pConn = self.photoOutput.connection(with: .video), pConn.isVideoOrientationSupported {
+                switch self.currentRotationAngle {
+                case 90: pConn.videoOrientation = .portrait
+                case 180: pConn.videoOrientation = .landscapeLeft
+                case 270: pConn.videoOrientation = .portraitUpsideDown
+                default: pConn.videoOrientation = .landscapeRight
+                }
+            }
+
             self.sessionQueue.asyncAfter(deadline: .now() + 0.35) {
                 let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
                 settings.isHighResolutionPhotoEnabled = false
@@ -1627,36 +1610,77 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
     }
     
     // ─────────────────────────────────────────────
-    // PC指示による傾き計測＆送信 (オンデマンド・ワンショット実行)
+    // 重力センサーによる動画の向き自動検知 (0, 90, 180, 270) & 傾き計測
     // ─────────────────────────────────────────────
     private let motionManager = CMMotionManager()
+
+    func startGravityOrientationTracker() {
+        guard motionManager.isDeviceMotionAvailable else { return }
+        if motionManager.isDeviceMotionActive { return }
+        motionManager.deviceMotionUpdateInterval = 0.2
+        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: .main) { [weak self] motion, _ in
+            guard let self = self, let motion = motion else { return }
+            if self.isRecording { return }
+            let gx = motion.gravity.x
+            let gy = motion.gravity.y
+            // 端末がほぼ水平に寝ている場合は直前の向きを維持
+            if abs(gx) < 0.30 && abs(gy) < 0.30 { return }
+            let detected: Int
+            if abs(gy) > abs(gx) + 0.15 {
+                // iOS gravity は下向き: 通常縦持ち(gy < 0) -> 90°, 逆さ縦持ち(gy > 0) -> 270°
+                detected = (gy <= 0) ? 90 : 270
+            } else if abs(gx) > abs(gy) + 0.15 {
+                // 反時計回り90°横持ち(gx < 0, .landscapeRight) -> 0°, 時計回り90°横持ち(gx > 0, .landscapeLeft) -> 180°
+                detected = (gx <= 0) ? 0 : 180
+            } else {
+                return
+            }
+            if detected != self.currentRotationAngle {
+                self.currentRotationAngle = detected
+                self.updateMovieOrientation()
+                print(String(format: "[GravityOrient] 🔄 自動検知 -> %d° (gx=%.2f, gy=%.2f)", detected, gx, gy))
+            }
+        }
+    }
+
+    func stopGravityOrientationTracker() {
+        if motionManager.isDeviceMotionActive {
+            motionManager.stopDeviceMotionUpdates()
+        }
+    }
 
     func measureAndSendTilt() {
         guard motionManager.isDeviceMotionAvailable else {
             print("[MotionTilt] ⚠️ ジャイロ・加速度センサーが利用不可です")
             return
         }
-        
-        // PCから指示された瞬間のみ起動 (0.05秒間だけ計測して即座に終了・負荷ゼロ)
-        motionManager.deviceMotionUpdateInterval = 0.05
-        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: .main) { [weak self] motion, _ in
-            guard let self = self, let motion = motion else { return }
-            
-            // 1回計測したら直ちに停止してCPU/バッテリー負荷を完全ゼロ化
-            self.motionManager.stopDeviceMotionUpdates()
-            
+
+        let handleMotion: (CMDeviceMotion) -> Void = { [weak self] motion in
+            guard let self = self else { return }
             let gz = motion.gravity.z
             let gx = motion.gravity.x
             // 横向き（Landscape）設置時の上下の傾き (Pitch角)
             // gravity.z: 水平時 0.0, 見上げ時 -1.0, 見下げ時 +1.0
             let pitch = asin(max(-1.0, min(1.0, -gz))) * (180.0 / .pi)
             let roll = gx * (180.0 / .pi)
-            
+
             self.latestPitch = pitch
             self.latestRoll = roll
-            
+
             print(String(format: "[MotionTilt] 📐 PC指示により傾き計測完了: カメラ=%@, Pitch=%+.2f°, Roll=%+.2f°", self.currentCameraRole, pitch, roll))
             self.sendTiltDataToPC(pitch: pitch, roll: roll)
+        }
+
+        if let current = motionManager.deviceMotion {
+            handleMotion(current)
+            return
+        }
+
+        startGravityOrientationTracker()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            if let m = self?.motionManager.deviceMotion {
+                handleMotion(m)
+            }
         }
     }
     
