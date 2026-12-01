@@ -164,8 +164,8 @@ struct ContentView: View {
                         
                         Spacer()
                         
-                        // バージョンバッジ (v2.28)
-                        Text("v2.28")
+                        // バージョンバッジ (v2.29)
+                        Text("v2.29")
                             .font(.system(size: 11, weight: .heavy))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -927,6 +927,14 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                 }
                 return
             }
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                guard let self = self else { return }
+                self.configure240fpsSession()
+            }
+        }
+    }
+
+    private func configure240fpsSession() {
             self.sessionQueue.async {
                 if !self.isSessionConfigured {
                     self.session.beginConfiguration()
@@ -941,6 +949,15 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                     }
                     
                     if self.session.canAddInput(input) { self.session.addInput(input) }
+                    // チャープ音同期用にマイク音声入力もセッションへ接続 (240fps映像と同時に音声トラックを録音)
+                    if let audioDevice = AVCaptureDevice.default(for: .audio),
+                       let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
+                       self.session.canAddInput(audioInput) {
+                        self.session.addInput(audioInput)
+                        print("[CameraAudio] ✅ マイク入力を録画セッションへ接続しました（チャープ音録音有効）")
+                    } else {
+                        print("[CameraAudio] ⚠️ マイク入力の追加をスキップしました（権限またはデバイス未許可）")
+                    }
                     if self.session.canAddOutput(self.movieOutput) { self.session.addOutput(self.movieOutput) }
                     if self.session.canAddOutput(self.videoDataOutput) {
                         self.videoDataOutput.alwaysDiscardsLateVideoFrames = true
@@ -999,7 +1016,6 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                 }
                 self.applyCameraPowerState()
             }
-        }
     }
     
     // ─────────────────────────────────────────────
