@@ -33,6 +33,7 @@ struct ContentView: View {
         case "cam_back_right": return "↘️ 右後カメラ (Back-Right)"
         case "cam_front_left": return "↖️ 左前カメラ (Front-Left)"
         case "cam_back_left": return "↙️ 左後カメラ (Back-Left)"
+        case "cam_rear": return "🔙 後ろカメラ (Rear)"
         default: return "📐 側面カメラ"
         }
     }
@@ -163,8 +164,8 @@ struct ContentView: View {
                         
                         Spacer()
                         
-                        // バージョンバッジ (v2.27)
-                        Text("v2.27")
+                        // バージョンバッジ (v2.28)
+                        Text("v2.28")
                             .font(.system(size: 11, weight: .heavy))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -569,13 +570,14 @@ struct ContentView: View {
                         }
                     }
 
-                    // 斜め配置 役割切り替え (右前 / 右後 / 左前 / 左後)
-                    HStack(spacing: 5) {
+                    // 斜め・後ろ配置 役割切り替え (右前 / 右後 / 左前 / 左後 / 後ろ)
+                    HStack(spacing: 4) {
                         ForEach([
                             ("cam_front_right", "↗️ 右前"),
                             ("cam_back_right", "↘️ 右後"),
                             ("cam_front_left", "↖️ 左前"),
-                            ("cam_back_left", "↙️ 左後")
+                            ("cam_back_left", "↙️ 左後"),
+                            ("cam_rear", "🔙 後ろ")
                         ], id: \.0) { roleId, label in
                             Button(action: {
                                 cameraRole = roleId
