@@ -164,8 +164,8 @@ struct ContentView: View {
                         
                         Spacer()
                         
-                        // バージョンバッジ (v2.29)
-                        Text("v2.29")
+                        // バージョンバッジ (v2.30)
+                        Text("v2.30")
                             .font(.system(size: 11, weight: .heavy))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -326,14 +326,14 @@ struct ContentView: View {
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.white)
                         
-                        ForEach([1.0, 1.5, 2.0, 3.0], id: \.self) { z in
+                        ForEach(camera.isUltraWideSupported ? [0.5, 1.0, 1.5, 2.0, 3.0] : [1.0, 1.5, 2.0, 3.0], id: \.self) { z in
                             Button(action: {
                                 baseZoom = CGFloat(z)
                                 camera.setZoom(factor: CGFloat(z))
                             }) {
                                 Text(String(format: "%.1fx", z))
                                     .font(.system(size: 13, weight: .heavy))
-                                    .padding(.horizontal, 10)
+                                    .padding(.horizontal, 9)
                                     .padding(.vertical, 5)
                                     .background(abs(camera.currentZoomFactor - CGFloat(z)) < 0.1 ? Color.yellow : Color.black.opacity(0.6))
                                     .foregroundColor(abs(camera.currentZoomFactor - CGFloat(z)) < 0.1 ? Color.black : Color.white)
@@ -784,6 +784,10 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
     @Published var isAutoCountingDown = false
     @Published var remainingSeconds = 0
     @Published var currentZoomFactor: CGFloat = 1.0
+    @Published var isUltraWideSupported: Bool = (AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) != nil)
+    @Published var isUsingUltraWide: Bool = false
+    private var activeVideoDevice: AVCaptureDevice?
+    private var activeVideoInput: AVCaptureDeviceInput?
     @Published var currentShutterDenominator: Double = 0
     @Published var currentISO: Float = 0
     @Published var statusMessage = "待機中 (240fps スタンバイ)"
@@ -934,6 +938,48 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
         }
     }
 
+    private func currentVideoDevice() -> AVCaptureDevice? {
+        if let dev = self.activeVideoDevice {
+            return dev
+        }
+        if self.isUsingUltraWide,
+           let uw = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) {
+            return uw
+        }
+        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+
+    private func selectBestHighFPSFormat(for device: AVCaptureDevice) -> (AVCaptureDevice.Format?, Int) {
+        var targetFPS: Int = 30
+        var bestFormat: AVCaptureDevice.Format?
+        let preferredSubtypes: [FourCharCode] = [
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        ]
+        // 8-bit SDR (420v / 420f) の 240fps -> 120fps -> 60fps を最優先選択 (10-bit HDRによる30fps制限回避)
+        for desiredFPS in [240, 120, 60] {
+            for require8Bit in [true, false] {
+                for format in device.formats {
+                    let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                    guard dims.width >= 1280 && dims.width <= 1920 else { continue }
+                    let subtype = CMFormatDescriptionGetMediaSubType(format.formatDescription)
+                    if require8Bit && !preferredSubtypes.contains(subtype) { continue }
+                    for range in format.videoSupportedFrameRateRanges {
+                        if range.maxFrameRate >= Double(desiredFPS) {
+                            bestFormat = format
+                            targetFPS = desiredFPS
+                            break
+                        }
+                    }
+                    if bestFormat != nil { break }
+                }
+                if bestFormat != nil { break }
+            }
+            if bestFormat != nil { break }
+        }
+        return (bestFormat, targetFPS)
+    }
+
     private func configure240fpsSession() {
             self.sessionQueue.async {
                 if !self.isSessionConfigured {
@@ -948,7 +994,11 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                         return
                     }
                     
-                    if self.session.canAddInput(input) { self.session.addInput(input) }
+                    if self.session.canAddInput(input) {
+                        self.session.addInput(input)
+                        self.activeVideoDevice = device
+                        self.activeVideoInput = input
+                    }
                     // チャープ音同期用にマイク音声入力もセッションへ接続 (240fps映像と同時に音声トラックを録音)
                     if let audioDevice = AVCaptureDevice.default(for: .audio),
                        let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
@@ -966,34 +1016,7 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                     }
                     // ※ photoOutput は常時接続すると240fpsが30fpsへ制限されるため、キャリブ静止画撮影時のみ一時追加する
                     
-                    var targetFPS: Int = 30
-                    var bestFormat: AVCaptureDevice.Format?
-                    let preferredSubtypes: [FourCharCode] = [
-                        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                    ]
-                    
-                    // 8-bit SDR (420v / 420f) の 240fps -> 120fps -> 60fps を最優先選択 (10-bit HDRによる30fps制限回避)
-                    for desiredFPS in [240, 120, 60] {
-                        for require8Bit in [true, false] {
-                            for format in device.formats {
-                                let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-                                guard dims.width >= 1280 && dims.width <= 1920 else { continue }
-                                let subtype = CMFormatDescriptionGetMediaSubType(format.formatDescription)
-                                if require8Bit && !preferredSubtypes.contains(subtype) { continue }
-                                for range in format.videoSupportedFrameRateRanges {
-                                    if range.maxFrameRate >= Double(desiredFPS) {
-                                        bestFormat = format
-                                        targetFPS = desiredFPS
-                                        break
-                                    }
-                                }
-                                if bestFormat != nil { break }
-                            }
-                            if bestFormat != nil { break }
-                        }
-                        if bestFormat != nil { break }
-                    }
+                    let (bestFormat, targetFPS) = self.selectBestHighFPSFormat(for: device)
                     
                     self.session.commitConfiguration()
 
@@ -1019,10 +1042,98 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
     }
     
     // ─────────────────────────────────────────────
-    // ズーム設定
+    // ズーム設定 (iPhone 12 mini 等の 0.5x 超広角物理レンズ切替対応)
     // ─────────────────────────────────────────────
+    private func switchCameraLens(useUltraWide: Bool, targetZoom: CGFloat) {
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard !self.isRecording && !self.isCapturingCalibPhoto else { return }
+            let deviceType: AVCaptureDevice.DeviceType = useUltraWide ? .builtInUltraWideCamera : .builtInWideAngleCamera
+            guard let newDevice = AVCaptureDevice.default(deviceType, for: .video, position: .back),
+                  let newInput = try? AVCaptureDeviceInput(device: newDevice) else {
+                return
+            }
+
+            self.session.beginConfiguration()
+            self.session.sessionPreset = .inputPriority
+            if let oldInput = self.activeVideoInput {
+                self.session.removeInput(oldInput)
+            }
+            if self.session.canAddInput(newInput) {
+                self.session.addInput(newInput)
+                self.activeVideoDevice = newDevice
+                self.activeVideoInput = newInput
+            } else if let oldInput = self.activeVideoInput, self.session.canAddInput(oldInput) {
+                self.session.addInput(oldInput)
+                self.session.commitConfiguration()
+                return
+            }
+            let (bestFormat, targetFPS) = self.selectBestHighFPSFormat(for: newDevice)
+            self.session.commitConfiguration()
+
+            if let format = bestFormat {
+                self.saved240Format = format
+                self.saved240FPS = targetFPS
+                self.applyLockedHighFPS(to: newDevice)
+            }
+            var finalZoomDisplay: CGFloat = useUltraWide ? 0.5 : 1.0
+            do {
+                try newDevice.lockForConfiguration()
+                if useUltraWide {
+                    newDevice.videoZoomFactor = 1.0
+                    finalZoomDisplay = 0.5
+                } else {
+                    let maxZoom = min(newDevice.activeFormat.videoMaxZoomFactor, 5.0)
+                    let clamped = max(1.0, min(targetZoom, maxZoom))
+                    newDevice.videoZoomFactor = clamped
+                    finalZoomDisplay = clamped
+                }
+                newDevice.unlockForConfiguration()
+            } catch {
+                print("[CameraLens] Zoom apply error:", error)
+            }
+
+            let actualFPS = newDevice.activeVideoMinFrameDuration.seconds > 0
+                ? Int(round(1.0 / newDevice.activeVideoMinFrameDuration.seconds))
+                : targetFPS
+            let msg = useUltraWide
+                ? "✅ 超広角 0.5x (\(actualFPS)fps ロック) 準備完了"
+                : "✅ 広角 1.0x (\(actualFPS)fps ロック) 準備完了"
+            DispatchQueue.main.async {
+                self.isUsingUltraWide = useUltraWide
+                self.currentZoomFactor = finalZoomDisplay
+                self.statusMessage = msg
+                self.updateMovieOrientation()
+            }
+        }
+    }
+
     func setZoom(factor: CGFloat) {
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else { return }
+        if factor < 0.85 && self.isUltraWideSupported {
+            if !self.isUsingUltraWide {
+                switchCameraLens(useUltraWide: true, targetZoom: 0.5)
+                return
+            }
+            guard let device = currentVideoDevice() else { return }
+            do {
+                try device.lockForConfiguration()
+                device.videoZoomFactor = 1.0
+                device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self.currentZoomFactor = 0.5
+                }
+            } catch {
+                print("UltraWide zoom error:", error)
+            }
+            return
+        }
+
+        if self.isUsingUltraWide {
+            switchCameraLens(useUltraWide: false, targetZoom: max(1.0, factor))
+            return
+        }
+
+        guard let device = currentVideoDevice() else { return }
         do {
             try device.lockForConfiguration()
             let maxZoom = min(device.activeFormat.videoMaxZoomFactor, 5.0)
@@ -1044,7 +1155,7 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
 
     func setShutterSpeed(denominator: Double) {
         self.desiredShutterDenominator = denominator
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else { return }
+        guard let device = currentVideoDevice() else { return }
         do {
             try device.lockForConfiguration()
             if denominator <= 0 {
@@ -1266,18 +1377,18 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                 self.session.startRunning()
                 needsReconfig = true
             }
-            if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
+            if let device = self.currentVideoDevice() {
                 self.applyLockedHighFPS(to: device)
             }
             self.updateMovieOrientation()
 
             let beginRec = {
                 guard self.isRecording else { return }
-                // セッション再構成ゼロでプレビュー出力だけを一時停止し、ISP帯域を240fps録画へ100%集中
+                // セッション再構成ゼロでプレビュー出力だけを一時停止し、ISP帯域を録画へ100%集中
                 if let prevConn = self.videoDataOutput.connection(with: .video) {
                     prevConn.isEnabled = false
                 }
-                if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
+                if let device = self.currentVideoDevice() {
                     self.applyLockedHighFPS(to: device)
                 }
                 if !self.movieOutput.isRecording {
@@ -1531,7 +1642,7 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                 self.photoOutput.isHighResolutionCaptureEnabled = false
                 self.session.addOutput(self.photoOutput)
             }
-            if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+            if let device = self.currentVideoDevice(),
                let refFmt = self.saved240Format {
                 let refFov = refFmt.videoFieldOfView
                 var bestCalibFmt: AVCaptureDevice.Format = refFmt
@@ -1549,7 +1660,8 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                 do {
                     try device.lockForConfiguration()
                     device.activeFormat = bestCalibFmt
-                    device.videoZoomFactor = max(1.0, min(self.currentZoomFactor, device.activeFormat.videoMaxZoomFactor))
+                    let hwZoom: CGFloat = self.isUsingUltraWide ? 1.0 : max(1.0, min(self.currentZoomFactor, device.activeFormat.videoMaxZoomFactor))
+                    device.videoZoomFactor = hwZoom
                     device.unlockForConfiguration()
                 } catch {}
             }
@@ -1583,7 +1695,7 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                 self.session.addOutput(self.movieOutput)
             }
             self.session.commitConfiguration()
-            if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
+            if let device = self.currentVideoDevice() {
                 self.applyLockedHighFPS(to: device)
             }
             self.updateMovieOrientation()
