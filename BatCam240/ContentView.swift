@@ -189,8 +189,8 @@ struct ContentView: View {
                         
                         Spacer()
                         
-                        // バージョンバッジ (v2.30)
-                        Text("v2.30")
+                        // バージョンバッジ (v2.33)
+                        Text("v2.33")
                             .font(.system(size: 11, weight: .heavy))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
