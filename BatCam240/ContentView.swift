@@ -865,6 +865,7 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
     var onRemoteSettingsReceived: (([String: Any]) -> Void)?
     
     @Published var isRecording = false
+    private var isTestModeRecording = false
     @Published var isUploading = false
     @Published var isAutoCountingDown = false
     @Published var remainingSeconds = 0
@@ -1415,6 +1416,7 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                         self.isKioskReadyOrRecording = true
                         self.startCameraSessionIfNeeded()
                         if !self.isRecording {
+                            self.isTestModeRecording = (json["test_mode"] as? Bool) ?? false
                             self.startRecording(
                                 autoDuration: duration,
                                 controllerIP: self.currentControllerIP,
@@ -1423,6 +1425,9 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                             )
                         }
                     } else if action == "STOP" {
+                        if let tm = json["test_mode"] as? Bool {
+                            self.isTestModeRecording = tm
+                        }
                         if self.isRecording {
                             self.stopRecordingAndUpload(
                                 controllerIP: self.currentControllerIP,
@@ -1635,62 +1640,65 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
 
         probeGroup.notify(queue: .global(qos: .userInitiated)) { [weak self] in
             guard let self = self else { return }
-            let targets = onlineTargets.isEmpty ? allTargets : onlineTargets
-            let isDual = (targets.count >= 2)
+            // 優先順位付き1台送信: 126PCがオンラインなら126PCのみへ送信し、オフライン時のみ手元PCへ送信して完了
+            let chosenIP: String
+            let cleanAnalysis = self.currentAnalysisIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            if onlineTargets.contains("192.168.0.126") {
+                chosenIP = "192.168.0.126"
+            } else if !cleanAnalysis.isEmpty && onlineTargets.contains(cleanAnalysis) {
+                chosenIP = cleanAnalysis
+            } else if let firstOnline = allTargets.first(where: { onlineTargets.contains($0) }) {
+                chosenIP = firstOnline
+            } else {
+                chosenIP = allTargets[0]
+            }
+
             let zoomStr = String(format: "%.2f", Double(self.currentZoomFactor))
             let peerParam = self.peerIpsQueryParam()
-            let dualParam = isDual ? "&dual_sent=1" : ""
+            let testParam = self.isTestModeRecording ? "&test_mode=1" : ""
 
             let config = URLSessionConfiguration.default
             config.waitsForConnectivity = false
             let session = URLSession(configuration: config)
 
-            let group = DispatchGroup()
-            var okCount = 0
-            var lastErr = ""
-            let lock = NSLock()
-
             DispatchQueue.main.async {
-                self.statusMessage = "⏳ 送信中 (\(targets.count)台のPCへ: \(targets.joined(separator: ", ")))..."
+                self.statusMessage = "⏳ 送信中 (-> \(chosenIP):8080)..."
             }
 
-            for targetIP in targets {
-                guard let url = URL(string: "http://\(targetIP):8080/api/analyze_video?camera=\(self.currentCameraRole)&zoom=\(zoomStr)\(dualParam)\(peerParam)") else {
-                    continue
+            guard let url = URL(string: "http://\(chosenIP):8080/api/analyze_video?camera=\(self.currentCameraRole)&zoom=\(zoomStr)&dual_sent=1\(testParam)\(peerParam)") else {
+                DispatchQueue.main.async {
+                    self.isTestModeRecording = false
+                    self.isUploading = false
+                    self.statusMessage = "❌ 送信URL生成エラー"
+                    self.applyCameraPowerState()
+                    self.pollNextCommand()
                 }
-                group.enter()
-                var request = URLRequest(url: url)
-                request.httpMethod = "POST"
-                request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                request.timeoutInterval = 60
+                return
+            }
 
-                let task = session.uploadTask(with: request, fromFile: fileURL) { _, response, error in
-                    lock.lock()
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            request.timeoutInterval = 60
+
+            let task = session.uploadTask(with: request, fromFile: fileURL) { [weak self] _, response, error in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.isTestModeRecording = false
+                    self.isUploading = false
                     if let httpRes = response as? HTTPURLResponse, httpRes.statusCode == 200 {
-                        okCount += 1
+                        self.statusMessage = "✅ 送信完了！(-> \(chosenIP) / \(self.currentCameraRole))"
                     } else if let error = error {
-                        lastErr += "\(targetIP):\(error.localizedDescription) "
+                        self.statusMessage = "❌ 送信失敗(\(chosenIP)): \(error.localizedDescription)"
                     } else {
                         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                        lastErr += "\(targetIP):HTTP\(code) "
+                        self.statusMessage = "❌ 送信失敗(\(chosenIP)): HTTP\(code)"
                     }
-                    lock.unlock()
-                    group.leave()
+                    self.applyCameraPowerState()
+                    self.pollNextCommand()
                 }
-                task.resume()
             }
-
-            group.notify(queue: .main) { [weak self] in
-                guard let self = self else { return }
-                self.isUploading = false
-                if okCount > 0 {
-                    self.statusMessage = "✅ 送信完了！(\(okCount)台のオンラインPCへ送信: \(self.currentCameraRole))"
-                } else {
-                    self.statusMessage = "❌ 送信失敗: \(lastErr)"
-                }
-                self.applyCameraPowerState()
-                self.pollNextCommand()
-            }
+            task.resume()
         }
     }
 
