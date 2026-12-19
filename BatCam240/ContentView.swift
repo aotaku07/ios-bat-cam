@@ -10,31 +10,48 @@ struct ContentView: View {
     
     // 設定の永続化 (PC区別撤廃: 最大3台まで対等に登録可能)
     @AppStorage("controllerIP") private var controllerIP: String = "192.168.0.112" // PC IP 1
-    @AppStorage("analysisIP") private var analysisIP: String = ""                  // PC IP 2
+    @AppStorage("analysisIP") private var analysisIP: String = "192.168.0.126"     // PC IP 2 (126解析PCを初期登録)
     @AppStorage("thirdIP") private var thirdIP: String = ""                        // PC IP 3
-    @AppStorage("cameraRole") private var cameraRole: String = "cam_side_right" // "cam_front", "cam_side_right", "cam_side_left"
+    @AppStorage("cameraRole") private var cameraRole: String = "cam_front_right"   // "cam_front_right", "cam_back_right", "cam_front_left", "cam_back_left", "cam_rear"
     @AppStorage("remoteEnabled") private var remoteEnabled: Bool = true
     @AppStorage("shutterSpeedDenominator") private var shutterSpeedDenominator: Double = 0 // 0 = Auto, 1000...2000 = Manual (1/x sec)
-    @AppStorage("aspectRatioMode") private var aspectRatioMode: String = "9:16" // "9:16", "16:9", "4:3", "1:1"
+    @AppStorage("aspectRatioMode") private var aspectRatioMode: String = "16:9"    // "9:16", "16:9", "4:3", "1:1"
     @AppStorage("chirpDetectionEnabled") private var chirpDetectionEnabled: Bool = false
-    @AppStorage("chirpThreshold") private var chirpThreshold: Double = 0.18 // デフォルト0.35から0.18へ引き下げ（遠距離・騒音対応）
+    @AppStorage("chirpThreshold") private var chirpThreshold: Double = 0.18        // デフォルト0.35から0.18へ引き下げ（遠距離・騒音対応）
     @AppStorage("cameraPowerMode_v28") private var cameraPowerMode: String = "manual_on" // デフォルトで常時ONにして起動直後からカメラ映像を確実に表示
-    
+    @AppStorage("uiHidden") private var uiHidden: Bool = false                     // UI非表示状態の永続化
+    @AppStorage("savedZoomFactor") private var savedZoomFactor: Double = 1.0       // ズーム倍率の永続化
+    @AppStorage("default_126_added_v1") private var default126Added: Bool = false
+
     @State private var showSettings: Bool = false
-    @State private var uiHidden: Bool = false
     @State private var baseZoom: CGFloat = 1.0
+
+    private func flushSettingsToDisk() {
+        let ud = UserDefaults.standard
+        ud.set(controllerIP, forKey: "controllerIP")
+        ud.set(analysisIP, forKey: "analysisIP")
+        ud.set(thirdIP, forKey: "thirdIP")
+        ud.set(cameraRole, forKey: "cameraRole")
+        ud.set(remoteEnabled, forKey: "remoteEnabled")
+        ud.set(shutterSpeedDenominator, forKey: "shutterSpeedDenominator")
+        ud.set(aspectRatioMode, forKey: "aspectRatioMode")
+        ud.set(chirpDetectionEnabled, forKey: "chirpDetectionEnabled")
+        ud.set(chirpThreshold, forKey: "chirpThreshold")
+        ud.set(cameraPowerMode, forKey: "cameraPowerMode_v28")
+        ud.set(uiHidden, forKey: "uiHidden")
+        ud.set(savedZoomFactor, forKey: "savedZoomFactor")
+        ud.set(true, forKey: "default_126_added_v1")
+        ud.synchronize()
+    }
 
     private func roleDisplayName(_ role: String) -> String {
         switch role {
-        case "cam_front": return "⚾ 正面カメラ (Front)"
-        case "cam_side_right": return "📐 右打席用 側面 (Right)"
-        case "cam_side_left": return "📐 左打席用 側面 (Left)"
         case "cam_front_right": return "↗️ 右前カメラ (Front-Right)"
         case "cam_back_right": return "↘️ 右後カメラ (Back-Right)"
         case "cam_front_left": return "↖️ 左前カメラ (Front-Left)"
         case "cam_back_left": return "↙️ 左後カメラ (Back-Left)"
         case "cam_rear": return "🔙 後ろカメラ (Rear)"
-        default: return "📐 側面カメラ"
+        default: return "↗️ 右前カメラ (Front-Right)"
         }
     }
 
@@ -51,6 +68,8 @@ struct ContentView: View {
                         }
                         .onEnded { _ in
                             baseZoom = camera.currentZoomFactor
+                            savedZoomFactor = Double(camera.currentZoomFactor)
+                            flushSettingsToDisk()
                         }
                 )
 
@@ -528,49 +547,7 @@ struct ContentView: View {
                         }
                     }
 
-                    // カメラ役割の切り替え (正面 / 右打席側面 / 左打席側面)
-                    HStack(spacing: 6) {
-                        Button(action: {
-                            cameraRole = "cam_front"
-                            restartListening()
-                        }) {
-                            Text("⚾ 正面")
-                                .font(.system(size: 12, weight: .bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(cameraRole == "cam_front" ? Color.blue : Color.white.opacity(0.15))
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
-                        }
-
-                        Button(action: {
-                            cameraRole = "cam_side_right"
-                            restartListening()
-                        }) {
-                            Text("📐 右打席 側面")
-                                .font(.system(size: 12, weight: .bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(cameraRole == "cam_side_right" ? Color.blue : Color.white.opacity(0.15))
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
-                        }
-
-                        Button(action: {
-                            cameraRole = "cam_side_left"
-                            restartListening()
-                        }) {
-                            Text("📐 左打席 側面")
-                                .font(.system(size: 12, weight: .bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(cameraRole == "cam_side_left" ? Color.blue : Color.white.opacity(0.15))
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
-                        }
-                    }
-
-                    // 斜め・後ろ配置 役割切り替え (右前 / 右後 / 左前 / 左後 / 後ろ)
+                    // カメラ役割切り替え (右前 / 右後 / 左前 / 左後 / 後ろ)
                     HStack(spacing: 4) {
                         ForEach([
                             ("cam_front_right", "↗️ 右前"),
@@ -586,7 +563,7 @@ struct ContentView: View {
                                 Text(label)
                                     .font(.system(size: 11, weight: .bold))
                                     .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
+                                    .padding(.vertical, 10)
                                     .background(cameraRole == roleId ? Color.purple : Color.white.opacity(0.15))
                                     .foregroundColor(.white)
                                     .cornerRadius(8)
@@ -704,7 +681,10 @@ struct ContentView: View {
             VStack {
                 HStack {
                     Spacer()
-                    Button(action: { uiHidden.toggle() }) {
+                    Button(action: {
+                        uiHidden.toggle()
+                        flushSettingsToDisk()
+                    }) {
                         Text(uiHidden ? "👁 UI表示" : "👁 UI隠す")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(.white)
@@ -722,9 +702,102 @@ struct ContentView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            UIDevice.current.isBatteryMonitoringEnabled = true
+
+            // 廃止済み役割(正面/右側面/左側面)が残っていたら右前へ移行
+            if cameraRole == "cam_front" || cameraRole == "cam_side_right" || cameraRole == "cam_side_left" {
+                cameraRole = "cam_front_right"
+            }
+            // 既存端末で PC IP 2 が未設定なら 126PC を一度だけ自動追加
+            if !default126Added {
+                if analysisIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && controllerIP.trimmingCharacters(in: .whitespacesAndNewlines) != "192.168.0.126"
+                    && thirdIP.trimmingCharacters(in: .whitespacesAndNewlines) != "192.168.0.126" {
+                    analysisIP = "192.168.0.126"
+                }
+                default126Added = true
+            }
+            flushSettingsToDisk()
+
+            camera.onRemoteSettingsReceived = { [weak camera] s in
+                var needRestart = false
+                if let nr = s["camera_role"] as? String,
+                   ["cam_front_right", "cam_back_right", "cam_front_left", "cam_back_left", "cam_rear"].contains(nr) {
+                    if nr != cameraRole {
+                        cameraRole = nr
+                        needRestart = true
+                    }
+                }
+                if let pm = s["power_mode"] as? String, ["auto", "manual_on", "manual_off"].contains(pm) {
+                    cameraPowerMode = pm
+                    camera?.setPowerMode(pm)
+                }
+                if let uih = s["ui_hidden"] as? Bool {
+                    uiHidden = uih
+                }
+                if let z = s["zoom"] as? Double, z >= 0.5, z <= 5.0 {
+                    savedZoomFactor = z
+                    baseZoom = CGFloat(z)
+                    camera?.setZoom(factor: CGFloat(z))
+                } else if let zn = s["zoom"] as? NSNumber {
+                    let z = zn.doubleValue
+                    if z >= 0.5 && z <= 5.0 {
+                        savedZoomFactor = z
+                        baseZoom = CGFloat(z)
+                        camera?.setZoom(factor: CGFloat(z))
+                    }
+                }
+                if let sh = s["shutter_denom"] as? NSNumber {
+                    let v = max(0.0, sh.doubleValue)
+                    shutterSpeedDenominator = v
+                    camera?.setShutterSpeed(denominator: v)
+                }
+                if let ratio = s["aspect_ratio"] as? String, ["9:16", "16:9", "4:3", "1:1"].contains(ratio) {
+                    aspectRatioMode = ratio
+                }
+                if let ce = s["chirp_enabled"] as? Bool {
+                    chirpDetectionEnabled = ce
+                    if ce {
+                        chirpDetector.detectionThreshold = Float(chirpThreshold)
+                        chirpDetector.startDetection()
+                    } else {
+                        chirpDetector.stopDetection()
+                    }
+                }
+                if let cth = s["chirp_threshold"] as? NSNumber {
+                    let v = cth.doubleValue
+                    if v >= 0.05 && v <= 0.9 {
+                        chirpThreshold = v
+                        chirpDetector.detectionThreshold = Float(v)
+                    }
+                }
+                if let ip1 = s["controller_ip"] as? String {
+                    let t = ip1.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if t != controllerIP { controllerIP = t; needRestart = true }
+                }
+                if let ip2 = s["analysis_ip"] as? String {
+                    let t = ip2.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if t != analysisIP { analysisIP = t; needRestart = true }
+                }
+                if let ip3 = s["third_ip"] as? String {
+                    let t = ip3.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if t != thirdIP { thirdIP = t; needRestart = true }
+                }
+                flushSettingsToDisk()
+                if needRestart {
+                    restartListening()
+                }
+            }
+
             camera.startGravityOrientationTracker()
             camera.setPowerMode(cameraPowerMode)
             camera.setup240fpsCamera()
+            if savedZoomFactor >= 0.5 && savedZoomFactor <= 5.0 {
+                baseZoom = CGFloat(savedZoomFactor)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    camera.setZoom(factor: CGFloat(savedZoomFactor))
+                }
+            }
             if shutterSpeedDenominator > 0 {
                 camera.setShutterSpeed(denominator: shutterSpeedDenominator)
             }
@@ -734,6 +807,17 @@ struct ContentView: View {
             }
             restartListening()
         }
+        .onChange(of: cameraRole) { _ in flushSettingsToDisk() }
+        .onChange(of: cameraPowerMode) { _ in flushSettingsToDisk() }
+        .onChange(of: controllerIP) { _ in flushSettingsToDisk() }
+        .onChange(of: analysisIP) { _ in flushSettingsToDisk() }
+        .onChange(of: thirdIP) { _ in flushSettingsToDisk() }
+        .onChange(of: aspectRatioMode) { _ in flushSettingsToDisk() }
+        .onChange(of: shutterSpeedDenominator) { _ in flushSettingsToDisk() }
+        .onChange(of: chirpDetectionEnabled) { _ in flushSettingsToDisk() }
+        .onChange(of: chirpThreshold) { _ in flushSettingsToDisk() }
+        .onChange(of: remoteEnabled) { _ in flushSettingsToDisk() }
+        .onChange(of: uiHidden) { _ in flushSettingsToDisk() }
         .onDisappear {
             camera.stopGravityOrientationTracker()
             chirpDetector.stopDetection()
@@ -773,11 +857,12 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
     private var currentControllerIP: String = ""
     private var currentAnalysisIP: String = ""
     private var currentThirdIP: String = ""
-    private var currentCameraRole: String = "cam_side_right"
+    private var currentCameraRole: String = "cam_front_right"
     
     private var isListening: Bool = false
     private var listeningTasks: [String: URLSessionDataTask] = [:]
     private var countdownTimer: Timer?
+    var onRemoteSettingsReceived: (([String: Any]) -> Void)?
     
     @Published var isRecording = false
     @Published var isUploading = false
@@ -1252,12 +1337,35 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
         }
     }
     
+    private func buildTelemetryQuery() -> String {
+        let ud = UserDefaults.standard
+        let lvl = UIDevice.current.batteryLevel
+        let batPct = lvl >= 0 ? Int(round(lvl * 100.0)) : -1
+        let st = UIDevice.current.batteryState
+        let chg = (st == .charging || st == .full) ? 1 : 0
+        let pm = ud.string(forKey: "cameraPowerMode_v28") ?? powerMode
+        let uih = ud.bool(forKey: "uiHidden") ? 1 : 0
+        let shutter = Int(round(ud.double(forKey: "shutterSpeedDenominator")))
+        let ratio = ud.string(forKey: "aspectRatioMode") ?? "16:9"
+        let chirp = ud.bool(forKey: "chirpDetectionEnabled") ? 1 : 0
+        let chirpTh = String(format: "%.2f", ud.object(forKey: "chirpThreshold") != nil ? ud.double(forKey: "chirpThreshold") : 0.18)
+        let rem = (ud.object(forKey: "remoteEnabled") != nil ? ud.bool(forKey: "remoteEnabled") : true) ? 1 : 0
+        let ip1 = (ud.string(forKey: "controllerIP") ?? currentControllerIP).trimmingCharacters(in: .whitespacesAndNewlines)
+        let ip2 = (ud.string(forKey: "analysisIP") ?? currentAnalysisIP).trimmingCharacters(in: .whitespacesAndNewlines)
+        let ip3 = (ud.string(forKey: "thirdIP") ?? currentThirdIP).trimmingCharacters(in: .whitespacesAndNewlines)
+        let enc: (String) -> String = { s in
+            s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
+        }
+        return "&os=ios&bat=\(batPct)&chg=\(chg)&pm=\(enc(pm))&uih=\(uih)&shutter=\(shutter)&ratio=\(enc(ratio))&chirp=\(chirp)&chirp_th=\(chirpTh)&rem=\(rem)&ip1=\(enc(ip1))&ip2=\(enc(ip2))&ip3=\(enc(ip3))"
+    }
+
     private func pollNextCommand(for cleanIP: String) {
         guard isListening else { return }
         
         let zoomStr = String(format: "%.2f", Double(currentZoomFactor))
         let peerParam = peerIpsQueryParam()
-        guard let url = URL(string: "http://\(cleanIP):8080/api/wait_command?camera=\(currentCameraRole)&zoom=\(zoomStr)\(peerParam)") else {
+        let teleParam = buildTelemetryQuery()
+        guard let url = URL(string: "http://\(cleanIP):8080/api/wait_command?camera=\(currentCameraRole)&zoom=\(zoomStr)\(peerParam)\(teleParam)") else {
             return
         }
         
@@ -1324,6 +1432,10 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                         }
                     } else if action == "MEASURE_TILT" {
                         self.measureAndSendTilt()
+                    } else if action == "UPDATE_SETTINGS" {
+                        if let sDict = json["settings"] as? [String: Any] {
+                            self.onRemoteSettingsReceived?(sDict)
+                        }
                     } else if action == "CAPTURE_CALIB_FRAME" {
                         self.isKioskReadyOrRecording = true
                         self.startCameraSessionIfNeeded()
@@ -1484,72 +1596,101 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
     }
     
     // ─────────────────────────────────────────────
-    // 登録されている全PC (最大3台) へ動画アップロード
+    // 登録されているオンラインPCへ動画アップロード（オフラインPCは1.5秒疎通確認で即時スキップ）
     // ─────────────────────────────────────────────
     private func uploadVideo(fileURL: URL) {
-        let targets = registeredPCIPs()
-        guard !targets.isEmpty else {
+        let allTargets = registeredPCIPs()
+        guard !allTargets.isEmpty else {
             statusMessage = "❌ 送信先PC IP無効"
             isUploading = false
             pollNextCommand()
             return
         }
-        let isDual = (targets.count >= 2)
-        let zoomStr = String(format: "%.2f", Double(currentZoomFactor))
-        let peerParam = peerIpsQueryParam()
-        let dualParam = isDual ? "&dual_sent=1" : ""
 
-        let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = true
-        let session = URLSession(configuration: config)
+        // 1.5秒の軽量疎通確認でオンラインPCのみを抽出（126PCオフライン時に60秒待たずにこのPCのみで完了）
+        let probeConfig = URLSessionConfiguration.ephemeral
+        probeConfig.waitsForConnectivity = false
+        probeConfig.timeoutIntervalForRequest = 1.5
+        probeConfig.timeoutIntervalForResource = 1.8
+        let probeSession = URLSession(configuration: probeConfig)
+        let probeGroup = DispatchGroup()
+        var onlineTargets: [String] = []
+        let probeLock = NSLock()
 
-        let group = DispatchGroup()
-        var okCount = 0
-        var lastErr = ""
-        let lock = NSLock()
-
-        DispatchQueue.main.async {
-            self.statusMessage = "⏳ 送信中 (\(targets.count)台のPCへ: \(targets.joined(separator: ", ")))..."
-        }
-
-        for targetIP in targets {
-            guard let url = URL(string: "http://\(targetIP):8080/api/analyze_video?camera=\(currentCameraRole)&zoom=\(zoomStr)\(dualParam)\(peerParam)") else {
-                continue
-            }
-            group.enter()
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            request.timeoutInterval = 60
-
-            let task = session.uploadTask(with: request, fromFile: fileURL) { _, response, error in
-                lock.lock()
-                if let httpRes = response as? HTTPURLResponse, httpRes.statusCode == 200 {
-                    okCount += 1
-                } else if let error = error {
-                    lastErr += "\(targetIP):\(error.localizedDescription) "
-                } else {
-                    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    lastErr += "\(targetIP):HTTP\(code) "
+        for ip in allTargets {
+            guard let pUrl = URL(string: "http://\(ip):8080/api/camera_status") else { continue }
+            probeGroup.enter()
+            var pReq = URLRequest(url: pUrl)
+            pReq.httpMethod = "GET"
+            pReq.timeoutInterval = 1.5
+            probeSession.dataTask(with: pReq) { _, resp, _ in
+                if let h = resp as? HTTPURLResponse, h.statusCode == 200 {
+                    probeLock.lock()
+                    onlineTargets.append(ip)
+                    probeLock.unlock()
                 }
-                lock.unlock()
-                group.leave()
-            }
-            task.resume()
+                probeGroup.leave()
+            }.resume()
         }
 
-        group.notify(queue: .main) { [weak self] in
+        probeGroup.notify(queue: .global(qos: .userInitiated)) { [weak self] in
             guard let self = self else { return }
-            self.isUploading = false
-            if okCount == targets.count {
-                self.statusMessage = "✅ 送信完了！(\(okCount)台のPCへ送信: \(self.currentCameraRole))"
-            } else if okCount > 0 {
-                self.statusMessage = "⚠️ 一部送信完了(\(okCount)/\(targets.count)) \(lastErr)"
-            } else {
-                self.statusMessage = "❌ 送信失敗: \(lastErr)"
+            let targets = onlineTargets.isEmpty ? allTargets : onlineTargets
+            let isDual = (targets.count >= 2)
+            let zoomStr = String(format: "%.2f", Double(self.currentZoomFactor))
+            let peerParam = self.peerIpsQueryParam()
+            let dualParam = isDual ? "&dual_sent=1" : ""
+
+            let config = URLSessionConfiguration.default
+            config.waitsForConnectivity = false
+            let session = URLSession(configuration: config)
+
+            let group = DispatchGroup()
+            var okCount = 0
+            var lastErr = ""
+            let lock = NSLock()
+
+            DispatchQueue.main.async {
+                self.statusMessage = "⏳ 送信中 (\(targets.count)台のPCへ: \(targets.joined(separator: ", ")))..."
             }
-            self.applyCameraPowerState()
-            self.pollNextCommand()
+
+            for targetIP in targets {
+                guard let url = URL(string: "http://\(targetIP):8080/api/analyze_video?camera=\(self.currentCameraRole)&zoom=\(zoomStr)\(dualParam)\(peerParam)") else {
+                    continue
+                }
+                group.enter()
+                var request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                request.timeoutInterval = 60
+
+                let task = session.uploadTask(with: request, fromFile: fileURL) { _, response, error in
+                    lock.lock()
+                    if let httpRes = response as? HTTPURLResponse, httpRes.statusCode == 200 {
+                        okCount += 1
+                    } else if let error = error {
+                        lastErr += "\(targetIP):\(error.localizedDescription) "
+                    } else {
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                        lastErr += "\(targetIP):HTTP\(code) "
+                    }
+                    lock.unlock()
+                    group.leave()
+                }
+                task.resume()
+            }
+
+            group.notify(queue: .main) { [weak self] in
+                guard let self = self else { return }
+                self.isUploading = false
+                if okCount > 0 {
+                    self.statusMessage = "✅ 送信完了！(\(okCount)台のオンラインPCへ送信: \(self.currentCameraRole))"
+                } else {
+                    self.statusMessage = "❌ 送信失敗: \(lastErr)"
+                }
+                self.applyCameraPowerState()
+                self.pollNextCommand()
+            }
         }
     }
 
