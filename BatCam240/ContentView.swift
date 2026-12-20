@@ -189,8 +189,8 @@ struct ContentView: View {
                         
                         Spacer()
                         
-                        // バージョンバッジ (v2.35)
-                        Text("v2.35")
+                        // バージョンバッジ (v2.36)
+                        Text("v2.36")
                             .font(.system(size: 11, weight: .heavy))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -1587,6 +1587,10 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
             }
             let triggerRoll = { [weak self] in
                 guard let self = self, self.isRecording else { return }
+                // 端数チャンク防止: 自動停止まで残り10秒未満ならロールせず最終チャンクに含める
+                if self.isAutoCountingDown && self.remainingSeconds < 10 {
+                    return
+                }
                 self.sessionQueue.async {
                     guard self.isRecording, self.movieOutput.isRecording, !self.isRollingChunk else { return }
                     self.isRollingChunk = true
