@@ -189,8 +189,8 @@ struct ContentView: View {
                         
                         Spacer()
                         
-                        // バージョンバッジ (v2.34)
-                        Text("v2.34")
+                        // バージョンバッジ (v2.35)
+                        Text("v2.35")
                             .font(.system(size: 11, weight: .heavy))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -882,6 +882,15 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
     private var currentChunkIndex: Int = 0
     private var isRollingChunk: Bool = false
     private var chunkRollTimer: Timer?
+    private let chunkUploadQueue = DispatchQueue(label: "com.amsp.batcam.chunkUpload", qos: .userInitiated)
+    private lazy var chunkUploadSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.timeoutIntervalForRequest = 180
+        cfg.timeoutIntervalForResource = 300
+        return URLSession(configuration: cfg)
+    }()
     @Published var isUploading = false
     @Published var isAutoCountingDown = false
     @Published var remainingSeconds = 0
@@ -1058,20 +1067,27 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         ]
-        // 8-bit SDR (420v / 420f) の 240fps -> 120fps -> 60fps を最優先選択 (10-bit HDRによる30fps制限回避)
+        // 8-bit SDR (420v / 420f) の 720p (1280x720) 240fps を最優先選択（Wi-Fi帯域＆デコード負荷最適化）
         for desiredFPS in [240, 120, 60] {
-            for require8Bit in [true, false] {
-                for format in device.formats {
-                    let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-                    guard dims.width >= 1280 && dims.width <= 1920 else { continue }
-                    let subtype = CMFormatDescriptionGetMediaSubType(format.formatDescription)
-                    if require8Bit && !preferredSubtypes.contains(subtype) { continue }
-                    for range in format.videoSupportedFrameRateRanges {
-                        if range.maxFrameRate >= Double(desiredFPS) {
-                            bestFormat = format
-                            targetFPS = desiredFPS
-                            break
+            for prefer720p in [true, false] {
+                for require8Bit in [true, false] {
+                    for format in device.formats {
+                        let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                        if prefer720p {
+                            guard dims.width == 1280 && dims.height == 720 else { continue }
+                        } else {
+                            guard dims.width >= 1280 && dims.width <= 1920 else { continue }
                         }
+                        let subtype = CMFormatDescriptionGetMediaSubType(format.formatDescription)
+                        if require8Bit && !preferredSubtypes.contains(subtype) { continue }
+                        for range in format.videoSupportedFrameRateRanges {
+                            if range.maxFrameRate >= Double(desiredFPS) {
+                                bestFormat = format
+                                targetFPS = desiredFPS
+                                break
+                            }
+                        }
+                        if bestFormat != nil { break }
                     }
                     if bestFormat != nil { break }
                 }
@@ -1559,16 +1575,29 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
         isRecording = true
         statusMessage = useChunking ? "🔴 240fps 録画中 (⚡\(Int(chunkDurationSec))秒チャンク先行)..." : "🔴 240fps 録画中..."
         
-        // 30秒チャンク先行送信タイマー (テスト撮影で chunk_sec >= 5 の場合のみ)
+        // 30秒チャンク先行送信タイマー (Wi-Fiバースト回避のため初回のみ10秒スタガリング: front=20s, side/back=30s, rear=40s)
         chunkRollTimer?.invalidate()
         chunkRollTimer = nil
         if useChunking {
-            chunkRollTimer = Timer.scheduledTimer(withTimeInterval: self.chunkDurationSec, repeats: true) { [weak self] _ in
+            let roleLow = self.currentCameraRole.lowercased()
+            var firstDelay = self.chunkDurationSec
+            if self.chunkDurationSec >= 25.0 {
+                if roleLow.contains("front") { firstDelay = max(10.0, self.chunkDurationSec - 10.0) }
+                else if roleLow.contains("rear") { firstDelay = self.chunkDurationSec + 10.0 }
+            }
+            let triggerRoll = { [weak self] in
                 guard let self = self, self.isRecording else { return }
                 self.sessionQueue.async {
                     guard self.isRecording, self.movieOutput.isRecording, !self.isRollingChunk else { return }
                     self.isRollingChunk = true
                     self.movieOutput.stopRecording()
+                }
+            }
+            chunkRollTimer = Timer.scheduledTimer(withTimeInterval: firstDelay, repeats: false) { [weak self] _ in
+                guard let self = self, self.isRecording else { return }
+                triggerRoll()
+                self.chunkRollTimer = Timer.scheduledTimer(withTimeInterval: self.chunkDurationSec, repeats: true) { _ in
+                    triggerRoll()
                 }
             }
         }
@@ -1733,40 +1762,46 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
             return
         }
 
-        func tryUpload(idx: Int) {
-            if idx >= candidateIPs.count {
-                finishFinal(msg: "❌ チャンク#\(chunkIndex) 送信失敗")
-                return
-            }
-            let targetIP = candidateIPs[idx]
-            let finalFlag = isFinal ? 1 : 0
-            let urlStr = "http://\(targetIP):8080/api/test_capture/upload_chunk?camera=\(role)&session_id=\(sid)&chunk_idx=\(chunkIndex)&is_final=\(finalFlag)&mode=\(mode)\(stepP)"
-            guard let url = URL(string: urlStr) else {
-                tryUpload(idx: idx + 1)
-                return
-            }
-            let config = URLSessionConfiguration.default
-            config.waitsForConnectivity = false
-            let session = URLSession(configuration: config)
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
-            request.timeoutInterval = 180
+        // 単一URLSession再利用 + カメラ内直列キュー送信（Wi-Fi衝突＆TCP再接続ロスを防止）
+        chunkUploadQueue.async { [weak self] in
+            guard let self = self else { return }
+            var uploaded = false
+            var uploadedIP = ""
+            for targetIP in candidateIPs {
+                let finalFlag = isFinal ? 1 : 0
+                let urlStr = "http://\(targetIP):8080/api/test_capture/upload_chunk?camera=\(role)&session_id=\(sid)&chunk_idx=\(chunkIndex)&is_final=\(finalFlag)&mode=\(mode)\(stepP)"
+                guard let url = URL(string: urlStr) else { continue }
+                var request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
+                request.timeoutInterval = 180
 
-            session.uploadTask(with: request, fromFile: fileURL) { _, response, error in
-                if let httpRes = response as? HTTPURLResponse, httpRes.statusCode == 200 {
-                    if isFinal {
-                        finishFinal(msg: "✅ 最終チャンク#\(chunkIndex) 送信完了！(-> \(targetIP))")
-                    } else {
-                        finishFinal(msg: "🔴 録画中 (⚡チャンク#\(chunkIndex) 送信済 -> \(targetIP))")
+                let sem = DispatchSemaphore(value: 0)
+                var ok = false
+                self.chunkUploadSession.uploadTask(with: request, fromFile: fileURL) { _, response, _ in
+                    if let httpRes = response as? HTTPURLResponse, httpRes.statusCode == 200 {
+                        ok = true
                     }
-                } else {
-                    tryUpload(idx: idx + 1)
-                }
-            }.resume()
-        }
+                    sem.signal()
+                }.resume()
+                sem.wait()
 
-        tryUpload(idx: 0)
+                if ok {
+                    uploaded = true
+                    uploadedIP = targetIP
+                    break
+                }
+            }
+            if uploaded {
+                if isFinal {
+                    finishFinal(msg: "✅ 最終チャンク#\(chunkIndex) 送信完了！(-> \(uploadedIP))")
+                } else {
+                    finishFinal(msg: "🔴 録画中 (⚡チャンク#\(chunkIndex) 送信済 -> \(uploadedIP))")
+                }
+            } else {
+                finishFinal(msg: "❌ チャンク#\(chunkIndex) 送信失敗")
+            }
+        }
     }
     
     // ─────────────────────────────────────────────
