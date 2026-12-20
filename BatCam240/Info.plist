@@ -9,13 +9,13 @@
     <key>CFBundleName</key>
     <string>BatCam240</string>
     <key>CFBundleDisplayName</key>
-    <string>BatCam v2.33</string>
+    <string>BatCam v2.34</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.33</string>
+    <string>2.34</string>
     <key>CFBundleVersion</key>
-    <string>30</string>
+    <string>31</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSCameraUsageDescription</key>
