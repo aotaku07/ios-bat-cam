@@ -875,6 +875,9 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
     
     @Published var isRecording = false
     private var isTestModeRecording = false
+    private var isShareRecordingMode = false
+    private var shareSessionId: String = ""
+    private var shareSlot: String = "front"
     private var chunkDurationSec: Double = 0
     private var chunkSessionId: String = ""
     private var chunkAnalysisMode: String = "both"
@@ -1096,6 +1099,54 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
             if bestFormat != nil { break }
         }
         return (bestFormat, targetFPS)
+    }
+
+    // 共有動画録画用: 1080p (1920x1080) 60fps 8-bit SDR フォーマットを適用
+    private func applyShare1080p60FPS(to device: AVCaptureDevice) {
+        let preferredSubtypes: [FourCharCode] = [
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        ]
+        var bestFmt: AVCaptureDevice.Format?
+        for prefer1080p in [true, false] {
+            for require8Bit in [true, false] {
+                for fmt in device.formats {
+                    let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                    if prefer1080p {
+                        guard dims.width == 1920 && dims.height == 1080 else { continue }
+                    } else {
+                        guard dims.width >= 1280 && dims.width <= 1920 else { continue }
+                    }
+                    let subtype = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+                    if require8Bit && !preferredSubtypes.contains(subtype) { continue }
+                    if fmt.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= 60.0 }) {
+                        bestFmt = fmt
+                        break
+                    }
+                }
+                if bestFmt != nil { break }
+            }
+            if bestFmt != nil { break }
+        }
+        guard let fmt = bestFmt else {
+            applyLockedHighFPS(to: device)
+            return
+        }
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = fmt
+            let frameDur = CMTime(value: 1, timescale: 60)
+            device.activeVideoMinFrameDuration = frameDur
+            device.activeVideoMaxFrameDuration = frameDur
+            let hwZoom: CGFloat = self.isUsingUltraWide ? 1.0 : max(1.0, min(self.currentZoomFactor, device.activeFormat.videoMaxZoomFactor))
+            device.videoZoomFactor = hwZoom
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            device.unlockForConfiguration()
+        } catch {
+            print("[Share 1080p60] Format config error: \(error)")
+        }
     }
 
     private func configure240fpsSession() {
@@ -1490,6 +1541,38 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                         if let sDict = json["settings"] as? [String: Any] {
                             self.onRemoteSettingsReceived?(sDict)
                         }
+                    } else if action == "START_SHARE_RECORDING" {
+                        self.isKioskReadyOrRecording = true
+                        self.startCameraSessionIfNeeded()
+                        if !self.isRecording {
+                            self.isShareRecordingMode = true
+                            self.isTestModeRecording = false
+                            self.chunkDurationSec = 0
+                            self.shareSessionId = (json["session_id"] as? String) ?? ""
+                            self.shareSlot = (json["slot"] as? String) ?? (self.currentCameraRole.lowercased().contains("rear") ? "rear" : "front")
+                            var shareDur: Double = 240.0
+                            if let dn = json["duration_sec"] as? NSNumber {
+                                shareDur = dn.doubleValue
+                            } else if let dd = json["duration_sec"] as? Double {
+                                shareDur = dd
+                            } else if let di = json["duration_sec"] as? Int {
+                                shareDur = Double(di)
+                            }
+                            self.startRecording(
+                                autoDuration: shareDur,
+                                controllerIP: self.currentControllerIP,
+                                analysisIP: self.currentAnalysisIP,
+                                cameraRole: self.currentCameraRole
+                            )
+                        }
+                    } else if action == "STOP_SHARE_RECORDING" {
+                        if self.isRecording {
+                            self.stopRecordingAndUpload(
+                                controllerIP: self.currentControllerIP,
+                                analysisIP: self.currentAnalysisIP,
+                                cameraRole: self.currentCameraRole
+                            )
+                        }
                     } else if action == "CAPTURE_CALIB_FRAME" {
                         self.isKioskReadyOrRecording = true
                         self.startCameraSessionIfNeeded()
@@ -1548,7 +1631,11 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                 needsReconfig = true
             }
             if let device = self.currentVideoDevice() {
-                self.applyLockedHighFPS(to: device)
+                if self.isShareRecordingMode {
+                    self.applyShare1080p60FPS(to: device)
+                } else {
+                    self.applyLockedHighFPS(to: device)
+                }
             }
             self.updateMovieOrientation()
 
@@ -1559,7 +1646,11 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                     prevConn.isEnabled = false
                 }
                 if let device = self.currentVideoDevice() {
-                    self.applyLockedHighFPS(to: device)
+                    if self.isShareRecordingMode {
+                        self.applyShare1080p60FPS(to: device)
+                    } else {
+                        self.applyLockedHighFPS(to: device)
+                    }
                 }
                 if !self.movieOutput.isRecording {
                     self.movieOutput.startRecording(to: tempURL, recordingDelegate: self)
@@ -1573,7 +1664,11 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
         }
         
         isRecording = true
-        statusMessage = useChunking ? "🔴 240fps 録画中 (⚡\(Int(chunkDurationSec))秒チャンク先行)..." : "🔴 240fps 録画中..."
+        if self.isShareRecordingMode {
+            statusMessage = "🔴 共有動画 1080p 60fps 録画中..."
+        } else {
+            statusMessage = useChunking ? "🔴 240fps 録画中 (⚡\(Int(chunkDurationSec))秒チャンク先行)..." : "🔴 240fps 録画中..."
+        }
         
         // 30秒チャンク先行送信タイマー (Wi-Fiバースト回避のため初回のみ10秒スタガリング: front=20s, side/back=30s, rear=40s)
         chunkRollTimer?.invalidate()
@@ -1713,7 +1808,72 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                 return
             }
         }
+        if self.isShareRecordingMode {
+            sessionQueue.async {
+                if let device = self.currentVideoDevice() {
+                    self.applyLockedHighFPS(to: device)
+                }
+            }
+            uploadShareVideo(fileURL: outputFileURL)
+            return
+        }
         uploadVideo(fileURL: outputFileURL)
+    }
+
+    // ─────────────────────────────────────────────
+    // 共有動画 (1080p 60fps 4分) アップロード -> 126 PC /api/share/upload
+    // ─────────────────────────────────────────────
+    private func uploadShareVideo(fileURL: URL) {
+        let c1 = currentControllerIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        let c2 = currentAnalysisIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        var targetIPs: [String] = []
+        if !c2.isEmpty { targetIPs.append(c2) }
+        if !c1.isEmpty && !targetIPs.contains(c1) { targetIPs.append(c1) }
+        let sid = self.shareSessionId
+        let slot = self.shareSlot
+        let role = self.currentCameraRole
+
+        DispatchQueue.main.async {
+            self.isRecording = false
+            self.isUploading = true
+            self.statusMessage = "📤 共有動画 (1080p 60fps) を126 PCへ送信中..."
+        }
+
+        func finishShare(_ msg: String) {
+            try? FileManager.default.removeItem(at: fileURL)
+            DispatchQueue.main.async {
+                self.isShareRecordingMode = false
+                self.shareSessionId = ""
+                self.isUploading = false
+                self.statusMessage = msg
+                self.applyCameraPowerState()
+                self.pollNextCommand()
+            }
+        }
+
+        guard let targetIP = targetIPs.first else {
+            finishShare("❌ 送信先IPが未設定です")
+            return
+        }
+        let cleanIP = targetIP.replacingOccurrences(of: "http://", with: "").replacingOccurrences(of: "https://", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let urlStr = "http://\(cleanIP):8080/api/share/upload?session_id=\(sid)&slot=\(slot)&camera=\(role)"
+        guard let url = URL(string: urlStr) else {
+            finishShare("❌ 共有アップロードURL生成失敗")
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 300
+
+        let task = self.chunkUploadSession.uploadTask(with: req, fromFile: fileURL) { _, response, error in
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), error == nil {
+                finishShare("✅ 共有動画送信完了 (1080p 60fps)")
+            } else {
+                finishShare("⚠️ 共有動画送信エラー: \(error?.localizedDescription ?? "HTTP error")")
+            }
+        }
+        task.resume()
     }
 
     // ─────────────────────────────────────────────
