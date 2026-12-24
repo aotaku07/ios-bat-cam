@@ -1001,10 +1001,12 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
             let frameDuration = CMTime(value: 1, timescale: Int32(self.saved240FPS))
             device.activeVideoMinFrameDuration = frameDuration
             device.activeVideoMaxFrameDuration = frameDuration
-            // 室内暗所で自動露出が 1/30秒 へ伸びて 30fps に落ちる現象を完全防止 (最大露光時間を 1/240秒 へハードウェアロック)
+            // オート露出時の最低シャッタースピードを 1/500秒 にハードウェア制限 (ブラー軽減＋30fps落ち防止、明るい時は自動でさらに高速化)
             let minExp = device.activeFormat.minExposureDuration
             let maxExp = device.activeFormat.maxExposureDuration
-            let clampedMaxExp = max(minExp, min(frameDuration, maxExp))
+            let minAutoShutterFloor = CMTime(value: 1, timescale: 500)
+            let targetAutoMaxExp = min(frameDuration, minAutoShutterFloor)
+            let clampedMaxExp = max(minExp, min(targetAutoMaxExp, maxExp))
             device.activeMaxExposureDuration = clampedMaxExp
 
             // マニュアルシャッター指定時はフォーマット/FPSロック直後に必ず再適用 (iOSの自動オート復帰を防止)
@@ -1328,14 +1330,18 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
         do {
             try device.lockForConfiguration()
             if denominator <= 0 {
-                // オート露出へ復帰
+                // オート露出へ復帰（最低シャッタースピード 1/500秒 を維持）
+                let minDuration = device.activeFormat.minExposureDuration
+                let maxDuration = device.activeFormat.maxExposureDuration
+                let floorDur = CMTime(value: 1, timescale: 500)
+                device.activeMaxExposureDuration = max(minDuration, min(floorDur, maxDuration))
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 }
                 DispatchQueue.main.async {
                     self.currentShutterDenominator = 0
                 }
-                print("[Camera] Exposure mode restored to continuousAutoExposure")
+                print("[Camera] Exposure mode restored to continuousAutoExposure (min shutter 1/500s)")
             } else {
                 // マニュアル固定 (1/1000 〜 1/2000秒)
                 let clampedDenom = max(500.0, min(denominator, 4000.0))
@@ -1443,10 +1449,25 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
         let enc: (String) -> String = { s in
             s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
         }
-        return "&os=ios&bat=\(batPct)&chg=\(chg)&pm=\(enc(pm))&uih=\(uih)&shutter=\(shutter)&ratio=\(enc(ratio))&chirp=\(chirp)&chirp_th=\(chirpTh)&rem=\(rem)&ip1=\(enc(ip1))&ip2=\(enc(ip2))&ip3=\(enc(ip3))&u1=\(u1)&u2=\(u2)&u3=\(u3)"
+        var actShutter = 0
+        var actIso = 0
+        if let dev = currentVideoDevice() {
+            let expSec = CMTimeGetSeconds(dev.exposureDuration)
+            if expSec.isFinite && expSec > 1e-6 {
+                actShutter = Int(round(1.0 / expSec))
+            }
+            if dev.iso.isFinite && dev.iso > 0 {
+                actIso = Int(round(dev.iso))
+            }
+        }
+        return "&os=ios&bat=\(batPct)&chg=\(chg)&pm=\(enc(pm))&uih=\(uih)&shutter=\(shutter)&act_shutter=\(actShutter)&act_iso=\(actIso)&ratio=\(enc(ratio))&chirp=\(chirp)&chirp_th=\(chirpTh)&rem=\(rem)&ip1=\(enc(ip1))&ip2=\(enc(ip2))&ip3=\(enc(ip3))&u1=\(u1)&u2=\(u2)&u3=\(u3)"
     }
 
     private func pollNextCommand(for cleanIP: String) {
+        if let oldTask = listeningTasks[cleanIP] {
+            oldTask.cancel()
+            listeningTasks.removeValue(forKey: cleanIP)
+        }
         guard isListening else { return }
         
         let zoomStr = String(format: "%.2f", Double(currentZoomFactor))
