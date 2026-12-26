@@ -879,6 +879,9 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
     private var shareSessionId: String = ""
     private var shareSlot: String = "front"
     private var chunkDurationSec: Double = 0
+    private var chunkPlanSeconds: [Double] = []
+    private var recordingStartedAt: Date? = nil
+    private var chunkPhaseLockedT0: Double? = nil
     private var chunkSessionId: String = ""
     private var chunkAnalysisMode: String = "both"
     private var chunkStepParam: String = ""
@@ -1531,6 +1534,17 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                             } else {
                                 self.chunkDurationSec = 0
                             }
+                            if let rawPlan = json["chunk_plan"] as? [NSNumber] {
+                                self.chunkPlanSeconds = rawPlan.map { $0.doubleValue }.filter { $0 >= 3.0 }
+                            } else if let rawPlanD = json["chunk_plan"] as? [Double] {
+                                self.chunkPlanSeconds = rawPlanD.filter { $0 >= 3.0 }
+                            } else {
+                                self.chunkPlanSeconds = []
+                            }
+                            if !self.chunkPlanSeconds.isEmpty && self.chunkDurationSec < 5.0 {
+                                self.chunkDurationSec = self.chunkPlanSeconds[0]
+                            }
+                            self.chunkPhaseLockedT0 = nil
                             self.chunkSessionId = (json["session_id"] as? String) ?? ""
                             self.chunkAnalysisMode = (json["analysis_mode"] as? String) ?? "both"
                             if let st = json["step"] as? Int {
@@ -1544,6 +1558,30 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                                 analysisIP: self.currentAnalysisIP,
                                 cameraRole: self.currentCameraRole
                             )
+                        }
+                    } else if action == "SET_CHUNK_PLAN" {
+                        let sid = (json["session_id"] as? String) ?? ""
+                        if self.isRecording && (sid.isEmpty || sid == self.chunkSessionId) {
+                            var newPlan: [Double] = []
+                            if let rawPlan = json["chunk_plan"] as? [NSNumber] {
+                                newPlan = rawPlan.map { $0.doubleValue }.filter { $0 >= 3.0 }
+                            } else if let rawPlanD = json["chunk_plan"] as? [Double] {
+                                newPlan = rawPlanD.filter { $0 >= 3.0 }
+                            }
+                            if !newPlan.isEmpty {
+                                self.chunkPlanSeconds = newPlan
+                                let t0 = (json["t0_sec"] as? NSNumber)?.doubleValue ?? (json["t0_sec"] as? Double)
+                                self.chunkPhaseLockedT0 = t0
+                                let totalDur = (json["duration"] as? NSNumber)?.doubleValue ?? newPlan.reduce(0, +)
+                                if let started = self.recordingStartedAt, self.isAutoCountingDown, totalDur > 0 {
+                                    let elapsed = Date().timeIntervalSince(started)
+                                    self.remainingSeconds = max(2, Int(ceil(totalDur - elapsed)))
+                                }
+                                self.scheduleNextChunkRollFromPlan()
+                                if let t0Val = t0 {
+                                    self.statusMessage = "🔴 240fps 録画中 (⚡位相ロック t0=\(String(format: "%.1f", t0Val))s)..."
+                                }
+                            }
                         }
                     } else if action == "STOP" {
                         if let tm = json["test_mode"] as? Bool {
@@ -1687,37 +1725,44 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
         isRecording = true
         if self.isShareRecordingMode {
             statusMessage = "🔴 共有動画 1080p 60fps 録画中..."
+        } else if useChunking && !self.chunkPlanSeconds.isEmpty {
+            statusMessage = "🔴 240fps 録画中 (⚡計画チャンク \(self.chunkPlanSeconds.count)分割)..."
         } else {
             statusMessage = useChunking ? "🔴 240fps 録画中 (⚡\(Int(chunkDurationSec))秒チャンク先行)..." : "🔴 240fps 録画中..."
         }
+        self.recordingStartedAt = Date()
         
-        // 30秒チャンク先行送信タイマー (Wi-Fiバースト回避のため初回のみ10秒スタガリング: front=20s, side/back=30s, rear=40s)
+        // チャンク先行送信タイマー (chunk_plan 指定時は初球t0位相ロック対応の可変切替、未指定時は従来の固定周期)
         chunkRollTimer?.invalidate()
         chunkRollTimer = nil
         if useChunking {
-            let roleLow = self.currentCameraRole.lowercased()
-            var firstDelay = self.chunkDurationSec
-            if self.chunkDurationSec >= 25.0 {
-                if roleLow.contains("front") { firstDelay = max(10.0, self.chunkDurationSec - 10.0) }
-                else if roleLow.contains("rear") { firstDelay = self.chunkDurationSec + 10.0 }
-            }
-            let triggerRoll = { [weak self] in
-                guard let self = self, self.isRecording else { return }
-                // 端数チャンク防止: 自動停止まで残り10秒未満ならロールせず最終チャンクに含める
-                if self.isAutoCountingDown && self.remainingSeconds < 10 {
-                    return
+            if !self.chunkPlanSeconds.isEmpty {
+                self.scheduleNextChunkRollFromPlan()
+            } else {
+                let roleLow = self.currentCameraRole.lowercased()
+                var firstDelay = self.chunkDurationSec
+                if self.chunkDurationSec >= 25.0 {
+                    if roleLow.contains("front") { firstDelay = max(10.0, self.chunkDurationSec - 10.0) }
+                    else if roleLow.contains("rear") { firstDelay = self.chunkDurationSec + 10.0 }
                 }
-                self.sessionQueue.async {
-                    guard self.isRecording, self.movieOutput.isRecording, !self.isRollingChunk else { return }
-                    self.isRollingChunk = true
-                    self.movieOutput.stopRecording()
+                let triggerRoll = { [weak self] in
+                    guard let self = self, self.isRecording else { return }
+                    // 端数チャンク防止: 自動停止まで残り10秒未満ならロールせず最終チャンクに含める
+                    if self.isAutoCountingDown && self.remainingSeconds < 10 {
+                        return
+                    }
+                    self.sessionQueue.async {
+                        guard self.isRecording, self.movieOutput.isRecording, !self.isRollingChunk else { return }
+                        self.isRollingChunk = true
+                        self.movieOutput.stopRecording()
+                    }
                 }
-            }
-            chunkRollTimer = Timer.scheduledTimer(withTimeInterval: firstDelay, repeats: false) { [weak self] _ in
-                guard let self = self, self.isRecording else { return }
-                triggerRoll()
-                self.chunkRollTimer = Timer.scheduledTimer(withTimeInterval: self.chunkDurationSec, repeats: true) { _ in
+                chunkRollTimer = Timer.scheduledTimer(withTimeInterval: firstDelay, repeats: false) { [weak self] _ in
+                    guard let self = self, self.isRecording else { return }
                     triggerRoll()
+                    self.chunkRollTimer = Timer.scheduledTimer(withTimeInterval: self.chunkDurationSec, repeats: true) { _ in
+                        triggerRoll()
+                    }
                 }
             }
         }
@@ -1748,6 +1793,31 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
         }
     }
     
+    private func scheduleNextChunkRollFromPlan() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isRecording, !self.chunkPlanSeconds.isEmpty else { return }
+            self.chunkRollTimer?.invalidate()
+            self.chunkRollTimer = nil
+            let idx = self.currentChunkIndex
+            // 最終チャンクはロールせず、自動停止タイマーで終了して最終送信する
+            guard idx < self.chunkPlanSeconds.count - 1 else { return }
+            let targetElapsed = self.chunkPlanSeconds.prefix(idx + 1).reduce(0.0, +)
+            let elapsed = Date().timeIntervalSince(self.recordingStartedAt ?? Date())
+            let delay = max(0.5, targetElapsed - elapsed)
+            self.chunkRollTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                guard let self = self, self.isRecording else { return }
+                if self.isAutoCountingDown && self.remainingSeconds < 4 {
+                    return
+                }
+                self.sessionQueue.async {
+                    guard self.isRecording, self.movieOutput.isRecording, !self.isRollingChunk else { return }
+                    self.isRollingChunk = true
+                    self.movieOutput.stopRecording()
+                }
+            }
+        }
+    }
+
     func stopRecordingAndUpload(controllerIP: String, analysisIP: String, cameraRole: String) {
         guard isRecording || movieOutput.isRecording else { return }
         countdownTimer?.invalidate()
@@ -1796,6 +1866,9 @@ class Camera240Manager: NSObject, ObservableObject, AVCaptureFileOutputRecording
                     guard let self = self, self.isRecording else { return }
                     if !self.movieOutput.isRecording {
                         self.movieOutput.startRecording(to: nextURL, recordingDelegate: self)
+                    }
+                    if !self.chunkPlanSeconds.isEmpty {
+                        self.scheduleNextChunkRollFromPlan()
                     }
                 }
                 uploadChunkVideo(fileURL: outputFileURL, chunkIndex: finishedIdx, isFinal: false)
